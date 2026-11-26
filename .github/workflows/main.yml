@@ -1,0 +1,117 @@
+name: Build F4SE plugin
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout with CommonLibF4RD
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # vcpkg fetches some sources (e.g. an fmt patch) from github.com, which
+      # sometimes answers 429 Too Many Requests. Cache the downloads and
+      # retry configuration with increasing waits.
+      - name: Cache vcpkg downloads
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\downloads
+          key: vcpkg-downloads-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-downloads-${{ runner.os }}-
+
+      - name: Configure x64 Release
+        shell: pwsh
+        run: |
+          $waits = @(0, 60, 180, 300)
+          foreach ($wait in $waits) {
+            if ($wait -gt 0) {
+              Write-Host "Configure failed; retrying in $wait seconds..."
+              Start-Sleep -Seconds $wait
+              Remove-Item -Recurse -Force build/vs2022 -ErrorAction SilentlyContinue
+            }
+            cmake --preset vs2022-windows-vcpkg
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+          }
+          throw "CMake configuration failed after $($waits.Count) attempts."
+        env:
+          VCPKG_ROOT: C:\vcpkg
+
+      - name: Build plugin
+        run: cmake --build --preset vs2022-release
+        env:
+          VCPKG_ROOT: C:\vcpkg
+
+      - name: Verify DLL output
+        shell: pwsh
+        run: |
+          $dll = "build/output/REW_UniversalWeaponSkinRandomizer.dll"
+          if (-not (Test-Path -LiteralPath $dll)) {
+            Write-Host "Expected DLL was not found at: $dll"
+            Write-Host "DLL files produced under build/:"
+            Get-ChildItem -Path build -Recurse -File -Filter "*.dll" -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host $_.FullName }
+            throw "The plugin DLL was not produced at the expected output path."
+          }
+
+          Get-Item -LiteralPath $dll | Format-List FullName, Length, LastWriteTime
+
+      - name: Upload DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: REW_UniversalWeaponSkinRandomizer
+          path: build/output/REW_UniversalWeaponSkinRandomizer.dll
+          if-no-files-found: error
+
+  build-stuck-actor-fix:
+    runs-on: windows-2022
+    defaults:
+      run:
+        working-directory: StuckActorFix
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache vcpkg downloads
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\downloads
+          key: vcpkg-downloads-${{ runner.os }}-${{ hashFiles('StuckActorFix/vcpkg.json') }}
+          restore-keys: |
+            vcpkg-downloads-${{ runner.os }}-
+
+      - name: Configure x64 Release
+        shell: pwsh
+        run: |
+          $waits = @(0, 60, 180, 300)
+          foreach ($wait in $waits) {
+            if ($wait -gt 0) {
+              Write-Host "Configure failed; retrying in $wait seconds..."
+              Start-Sleep -Seconds $wait
+              Remove-Item -Recurse -Force build/vs2022 -ErrorAction SilentlyContinue
+            }
+            cmake --preset vs2022-windows-vcpkg
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+          }
+          throw "CMake configuration failed after $($waits.Count) attempts."
+        env:
+          VCPKG_ROOT: C:\vcpkg
+
+      - name: Build plugin
+        run: cmake --build --preset vs2022-release
+        env:
+          VCPKG_ROOT: C:\vcpkg
+
+      - name: Upload DLL and INI
+        uses: actions/upload-artifact@v4
+        with:
+          name: StuckActorFix
+          path: |
+            StuckActorFix/build/output/StuckActorFix.dll
+            StuckActorFix/build/output/StuckActorFix.ini
+          if-no-files-found: error
