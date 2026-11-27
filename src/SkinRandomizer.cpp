@@ -1,4 +1,4 @@
-// REW Universal Weapon Skin Randomizer 3.2.3
+// REW Universal Weapon Skin Randomizer 3.2.4
 //
 // Gives weapons on NPCs, in loot containers and placed in the world a random
 // paint (a material-swap OMOD) that was made for that weapon.
@@ -535,20 +535,56 @@ namespace
         return false;
     }
 
-    // A purely cosmetic skin changes materials and nothing else: every property
-    // is a material swap and it pulls in no other mods. Barrels, receivers and
+    // Weapon properties a paint may change besides its material swap without
+    // changing how the weapon plays.
+    constexpr std::uint32_t kValueProperty = 0x1D;
+    constexpr std::uint32_t kKeywordsProperty = 0x1F;
+
+    // Many paints (Gunmetal, Service Rifle stickers, the vanilla bat stains,
+    // the Chinese grenade launcher paints) also raise the sale value a little
+    // and add the "dn_HasMaterial..." keyword that the naming rules use to put
+    // "Gold" or "Stained" in the weapon's name. Both are harmless.
+    [[nodiscard]] bool IsHarmlessPaintProperty(const RE::BGSMod::Property::Mod& a_property)
+    {
+        if (a_property.target == kValueProperty) {
+            return a_property.type == RE::BGSMod::Property::TYPE::kFloat;
+        }
+        if (a_property.target == kKeywordsProperty) {
+            if (a_property.type != RE::BGSMod::Property::TYPE::kForm ||
+                a_property.op != RE::BGSMod::Property::OP::kAdd ||
+                !a_property.data.form ||
+                a_property.data.form->GetFormType() != RE::ENUM_FORM_ID::kKYWD) {
+                return false;
+            }
+            const auto* keyword = static_cast<const RE::BGSKeyword*>(a_property.data.form);
+            const std::string_view id{ keyword->formEditorID.c_str() ? keyword->formEditorID.c_str() : "" };
+            // Only naming keywords: never FeaturedItem, UnscrappableObject,
+            // HasLegendary_..., animation or perk keywords.
+            return id.find("dn_HasMaterial") != std::string_view::npos ||
+                   id.find("dn_HasPaint") != std::string_view::npos;
+        }
+        return false;
+    }
+
+    // A cosmetic skin changes materials and nothing that affects play: every
+    // property is a material swap (or a harmless value/name-keyword change, see
+    // above) and it pulls in no other mods. Barrels, receivers, ammo and
     // similar parts that also swap a material are rejected.
     [[nodiscard]] bool IsPurelyCosmetic(const RE::BGSMod::Attachment::Mod::Data& a_data)
     {
         if (a_data.attachmentCount != 0) {
             return false;
         }
+        bool swaps = false;
         for (std::uint32_t i = 0; i < a_data.propertyModCount; ++i) {
-            if (!IsMaterialSwapProperty(a_data.propertyMods[i])) {
+            const auto& property = a_data.propertyMods[i];
+            if (IsMaterialSwapProperty(property)) {
+                swaps = true;
+            } else if (!IsHarmlessPaintProperty(property)) {
                 return false;
             }
         }
-        return true;
+        return swaps;
     }
 
     [[nodiscard]] const RE::BGSKeyword* GetAttachPointKeyword(const RE::BGSMod::Attachment::Mod& a_mod)
@@ -1092,7 +1128,8 @@ namespace
                     output << "LegendarySkinChance=" << g_legendarySkinChance << "\n";
                 }
                 if (!cosmeticSeen) {
-                    output << "\n; 1 = only use OMODs whose sole effect is a material swap (recommended).\n";
+                    output << "\n; 1 = only use OMODs that change nothing but the look: a material swap, plus at most the\n";
+                    output << "; material name tag and small sale-value change many paints carry (recommended).\n";
                     output << "; 0 = also use OMODs that add a material swap alongside other properties or included mods.\n";
                     output << "CosmeticOnly=" << (g_cosmeticOnly ? 1 : 0) << "\n";
                 }

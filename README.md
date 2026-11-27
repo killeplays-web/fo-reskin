@@ -1,6 +1,6 @@
 # REW Universal Weapon Skin Randomizer
 
-Version 3.2.3. An F4SE plugin that gives weapons on NPCs, in loot containers and placed in
+Version 3.2.4. An F4SE plugin that gives weapons on NPCs, in loot containers and placed in
 the world a random paint that was made for that weapon. It uses the paints your installed
 mods already provide (material-swap weapon OMODs). No ESP, no RobCo Patcher, no code hooks.
 
@@ -92,7 +92,7 @@ be yours once you put something into it again.
 |---|---|---|
 | `NormalSkinChance` | 25 | Chance (0-100) for an ordinary weapon. |
 | `LegendarySkinChance` | 80 | Chance (0-100) for a weapon with a legendary effect. |
-| `CosmeticOnly` | 1 | Only use OMODs whose sole effect is a material swap. |
+| `CosmeticOnly` | 1 | Only use OMODs that change nothing but the look: a material swap, plus at most a `dn_HasMaterial…` name keyword and a sale-value change. |
 | `AllowUniversalSkins` | 0 | Use paints that fit many weapons on all of them, without the material check. |
 | `SkinStackedWeapons` | 1 | Also give skins to weapons kept as one stack, one weapon at a time. |
 | `SkinVendorStock` | 1 | Also give skins to vendor stock. Selling to a vendor then does not make the stock yours. |

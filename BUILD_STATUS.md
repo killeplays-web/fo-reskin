@@ -224,3 +224,20 @@ The supplied log shows the MinHook inventory hook installing and the game runnin
   added) looks again once the parts exist. Logged once per session.
 - Weapons already left without parts stay that way; attaching parts at a workbench repairs them.
 - Not compiled or tested in-game here.
+
+## Version 3.2.4: more paints count as cosmetic
+
+With `CosmeticOnly=1`, a paint used to be turned away if it had any property besides its
+material swap. Many real paints also carry two harmless extras:
+
+- a small sale-value change (property 0x1D), e.g. Gunmetal's Gold/Brass/Polished finishes and
+  the Service Rifle stickers;
+- an added `dn_HasMaterial…` keyword, which only lets the naming rules put "Gold", "Stained",
+  "Military" and so on in the weapon's name (the vanilla bat stains, Nuka-World Handmade
+  paints, Chinese grenade launcher and Service Rifle paints).
+
+These now count as cosmetic. Anything else still disqualifies an OMOD: included mods, damage,
+weight, ammo, projectiles, enchantments, and any other keyword (FeaturedItem,
+UnscrappableObject, HasLegendary_…, animation keywords). On the reference load order this
+adds about 81 paints. The 80 3DScopes reticles that target `ma_LaserMusket_Muzzle` are scope
+reticles, not paints, and stay unused.

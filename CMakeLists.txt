@@ -8,7 +8,7 @@ if (DEFINED VCPKG_ROOT)
     set(VCPKG_TARGET_TRIPLET "x64-windows-static-md" CACHE STRING "" FORCE)
 endif()
 
-project(REW_UniversalWeaponSkinRandomizer VERSION 3.2.3 LANGUAGES CXX)
+project(REW_UniversalWeaponSkinRandomizer VERSION 3.2.4 LANGUAGES CXX)
 
 if (PROJECT_SOURCE_DIR STREQUAL PROJECT_BINARY_DIR)
     message(FATAL_ERROR "In-source builds are not supported.")
