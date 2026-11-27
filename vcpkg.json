@@ -1,6 +1,6 @@
 {
   "name": "rew-universal-weapon-skin-randomizer",
-  "version-string": "3.2.2",
+  "version-string": "3.2.3",
   "description": "A conservative F4SE plugin that discovers native Fallout 4 weapon paint OMODs and applies them to eligible non-player inventory and world weapon instances.",
   "license": "MIT",
   "dependencies": [

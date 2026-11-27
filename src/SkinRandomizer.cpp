@@ -1,4 +1,4 @@
-// REW Universal Weapon Skin Randomizer 3.2.2
+// REW Universal Weapon Skin Randomizer 3.2.3
 //
 // Gives weapons on NPCs, in loot containers and placed in the world a random
 // paint (a material-swap OMOD) that was made for that weapon.
@@ -1442,7 +1442,22 @@ namespace
         RuntimeFormID skinMod{ 0 };  // the skin OMOD, if the skin is one
         bool legendary{ false };
         std::vector<const RE::BGSKeyword*> occupiedAttachPoints;
+        // Enabled mods that are neither a skin nor the legendary effect: the
+        // weapon's barrel, grip, receiver... 0 means the game has not applied
+        // the weapon's default template yet.
+        std::size_t parts{ 0 };
     };
+
+    // Counts weapons left alone because their parts were not built yet; logged once.
+    std::atomic<std::uint64_t> g_partlessSkips{ 0 };
+
+    void NotePartlessSkip()
+    {
+        if (g_partlessSkips.fetch_add(1) == 0) {
+            spdlog::info("A weapon had no parts yet (its default template not applied); it is left unskinned until a "
+                         "later check finds its parts (this is logged once).");
+        }
+    }
 
     [[nodiscard]] AttachedMods InspectAttachedMods(const RE::ExtraDataList* a_extra)
     {
@@ -1481,6 +1496,8 @@ namespace
             }
             if (g_legendaryAttachPoint && attachPoint == g_legendaryAttachPoint) {
                 result.legendary = true;
+            } else if (!g_materialSwapOmods.contains(entry.objectID)) {
+                ++result.parts;
             }
             result.occupiedAttachPoints.push_back(attachPoint);
         }
@@ -1527,6 +1544,15 @@ namespace
         const auto attached = InspectAttachedMods(a_extra);
         a_legendary = attached.legendary;
         if (attached.hasSkin) {
+            return nullptr;
+        }
+        if (attached.parts == 0) {
+            // No parts yet: the game builds them from the weapon's default template
+            // when it first needs the instance. Attaching a skin now would create a
+            // mod list holding only the skin, the template would never be applied,
+            // and the weapon would have no barrel, grip or receiver. A later trigger
+            // (model loaded, activated, added) looks again.
+            NotePartlessSkip();
             return nullptr;
         }
         const auto eligible = BuildEligibleCandidates(a_candidates, attached);
@@ -1857,6 +1883,9 @@ namespace
 
                     if (attached.hasSkin) {
                         group.existingSkins.insert(group.existingSkins.end(), stack->count, attached.skinMod);
+                    } else if (attached.parts == 0) {
+                        // Parts not built yet (see ChooseSkin): leave it, a later trigger looks again.
+                        NotePartlessSkip();
                     } else {
                         if (group.unskinned.empty()) {
                             group.eligible = BuildEligibleCandidates(*candidates, attached);

@@ -1,6 +1,6 @@
 # REW Universal Weapon Skin Randomizer
 
-Version 3.2.2. An F4SE plugin that gives weapons on NPCs, in loot containers and placed in
+Version 3.2.3. An F4SE plugin that gives weapons on NPCs, in loot containers and placed in
 the world a random paint that was made for that weapon. It uses the paints your installed
 mods already provide (material-swap weapon OMODs). No ESP, no RobCo Patcher, no code hooks.
 

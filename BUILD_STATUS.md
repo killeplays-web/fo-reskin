@@ -207,3 +207,20 @@ The supplied log shows the MinHook inventory hook installing and the game runnin
 - The save summary now includes how many weapons were rolled and how many won, so the share
   can be compared with the chance in the INI, and is only written when it changed.
 - Not tested in-game.
+
+
+## Version 3.2.3: no skins on weapons whose parts are not built yet
+
+- **Bug:** weapons from leveled lists (Lever-Action, Radium Rifle and others) could end up with
+  no barrel, grip or receiver: invisible parts, empty slots at the workbench. With
+  `CheckCellsOnAttach=1` the plugin looks at a cell's actors, containers and placed weapons
+  before their models are built. At that point such a weapon may have no mod list yet (or a
+  null one, the 3.2.2 warning); the game applies the weapon's default template when it first
+  needs the instance. Attaching the skin first created a mod list holding only the skin, so
+  the template was never applied.
+- **Fix:** `InspectAttachedMods()` counts the weapon's parts (enabled mods that are neither a
+  skin nor the legendary effect). A weapon with no parts is left alone, in both the world-weapon
+  path (`ChooseSkin`) and the inventory planner; a later trigger (model loaded, activated,
+  added) looks again once the parts exist. Logged once per session.
+- Weapons already left without parts stay that way; attaching parts at a workbench repairs them.
+- Not compiled or tested in-game here.

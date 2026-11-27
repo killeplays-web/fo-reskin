@@ -96,6 +96,6 @@ bool Plugin::Initialize(const F4SE::LoadInterface* a_f4se)
         return false;
     }
 
-    spdlog::info("REW Universal Weapon Skin Randomizer 3.2.2 loaded; skins are looked up when the game data is ready.");
+    spdlog::info("REW Universal Weapon Skin Randomizer 3.2.3 loaded; skins are looked up when the game data is ready.");
     return true;
 }
