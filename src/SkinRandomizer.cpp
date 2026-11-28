@@ -1,4 +1,4 @@
-// REW Universal Weapon Skin Randomizer 3.2.4
+// REW Universal Weapon Skin Randomizer 3.2.5
 //
 // Gives weapons on NPCs, in loot containers and placed in the world a random
 // paint (a material-swap OMOD) that was made for that weapon.
@@ -1488,12 +1488,68 @@ namespace
     // Counts weapons left alone because their parts were not built yet; logged once.
     std::atomic<std::uint64_t> g_partlessSkips{ 0 };
 
-    void NotePartlessSkip()
+    // Weapons seen without parts, by holder and weapon: logged when seen (first 60), and
+    // again once when one of them is later found with its parts built.
+    std::mutex g_partlessMutex;
+    std::unordered_set<std::uint64_t> g_partlessSeen;
+
+    [[nodiscard]] std::uint64_t PartlessKey(const RE::TESForm* a_owner, const RE::TESObjectWEAP* a_weapon)
     {
-        if (g_partlessSkips.fetch_add(1) == 0) {
-            spdlog::info("A weapon had no parts yet (its default template not applied); it is left unskinned until a "
-                         "later check finds its parts (this is logged once).");
+        return (static_cast<std::uint64_t>(a_owner ? a_owner->GetFormID() : 0) << 32) |
+               (a_weapon ? a_weapon->GetFormID() : 0);
+    }
+
+    void NotePartlessSkip(
+        const RE::TESForm* a_owner,
+        const RE::TESObjectWEAP* a_weapon,
+        const RE::ExtraDataList* a_extra,
+        std::string_view a_where)
+    {
+        const auto n = g_partlessSkips.fetch_add(1);
+        {
+            const std::scoped_lock lock(g_partlessMutex);
+            if (!g_partlessSeen.insert(PartlessKey(a_owner, a_weapon)).second) {
+                return;   // this holder and weapon were logged already
+            }
         }
+        if (n >= 60) {
+            return;
+        }
+        // What the weapon's mod list looks like: missing (normal before the default
+        // template is applied) or present but holding no parts (already broken).
+        std::string state = "no mod list yet";
+        if (const auto* instance = a_extra ? a_extra->GetByType<RE::BGSObjectInstanceExtra>() : nullptr) {
+            std::size_t total = 0;
+            std::size_t enabled = 0;
+            for (const auto& entry : SafeIndexData(instance)) {
+                ++total;
+                if (entry.disabled == 0) {
+                    ++enabled;
+                }
+            }
+            state = fmt::format("mod list present with {} entr{} ({} enabled) but no parts", total,
+                total == 1 ? "y" : "ies", enabled);
+        }
+        const auto* reference = a_owner ? a_owner->As<RE::TESObjectREFR>() : nullptr;
+        const auto* base = reference ? reference->GetObjectReference() : nullptr;
+        const auto* cell = reference ? reference->parentCell : nullptr;
+        spdlog::info(
+            "Weapon without parts: {:08X} [{}] in {} {:08X} (base {:08X} [{}], cell {:08X} [{}]); {}; left unskinned.",
+            a_weapon ? a_weapon->GetFormID() : 0, a_weapon ? SourceFile(a_weapon) : "?", a_where,
+            a_owner ? a_owner->GetFormID() : 0, base ? base->GetFormID() : 0, base ? SourceFile(base) : "-",
+            cell ? cell->GetFormID() : 0, cell ? SourceFile(cell) : "-", state);
+    }
+
+    void NotePartsBuilt(const RE::TESForm* a_owner, const RE::TESObjectWEAP* a_weapon)
+    {
+        {
+            const std::scoped_lock lock(g_partlessMutex);
+            if (g_partlessSeen.empty() || g_partlessSeen.erase(PartlessKey(a_owner, a_weapon)) == 0) {
+                return;
+            }
+        }
+        spdlog::info("Weapon {:08X} in {:08X}, seen earlier without parts, now has its parts.",
+            a_weapon ? a_weapon->GetFormID() : 0, a_owner ? a_owner->GetFormID() : 0);
     }
 
     [[nodiscard]] AttachedMods InspectAttachedMods(const RE::ExtraDataList* a_extra)
@@ -1589,9 +1645,10 @@ namespace
             // mod list holding only the skin, the template would never be applied,
             // and the weapon would have no barrel, grip or receiver. A later trigger
             // (model loaded, activated, added) looks again.
-            NotePartlessSkip();
+            NotePartlessSkip(a_owner, a_weapon, a_extra, "the world, reference");
             return nullptr;
         }
+        NotePartsBuilt(a_owner, a_weapon);
         const auto eligible = BuildEligibleCandidates(a_candidates, attached);
         if (eligible.empty()) {
             return nullptr;
@@ -1922,8 +1979,9 @@ namespace
                         group.existingSkins.insert(group.existingSkins.end(), stack->count, attached.skinMod);
                     } else if (attached.parts == 0) {
                         // Parts not built yet (see ChooseSkin): leave it, a later trigger looks again.
-                        NotePartlessSkip();
+                        NotePartlessSkip(std::addressof(a_owner), weapon, extra, "the inventory of");
                     } else {
+                        NotePartsBuilt(std::addressof(a_owner), weapon);
                         if (group.unskinned.empty()) {
                             group.eligible = BuildEligibleCandidates(*candidates, attached);
                             group.legendary = attached.legendary;

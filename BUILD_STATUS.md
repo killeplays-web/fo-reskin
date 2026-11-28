@@ -241,3 +241,12 @@ weight, ammo, projectiles, enchantments, and any other keyword (FeaturedItem,
 UnscrappableObject, HasLegendary_…, animation keywords). On the reference load order this
 adds about 81 paints. The 80 3DScopes reticles that target `ma_LaserMusket_Muzzle` are scope
 reticles, not paints, and stay unused.
+
+## Version 3.2.5: partless weapons are described in the log
+
+Every weapon found without parts (its default template not applied) is now logged once per
+holder (first 60): the weapon and its plugin, the reference / actor / container holding it, that
+holder's base object and cell with their plugins, and whether the weapon has no mod list yet
+(normal before the game builds it) or a mod list that holds no parts (already broken before REW
+saw it). When one of those weapons is later found with its parts built, that is logged too. This
+tells apart weapons the game builds later from weapons a plugin or another mod placed broken.
