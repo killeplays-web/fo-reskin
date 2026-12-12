@@ -1,6 +1,6 @@
 # REW Universal Weapon Skin Randomizer
 
-Version 3.2.5. An F4SE plugin that gives weapons on NPCs, in loot containers and placed in
+Version 3.3.3. An F4SE plugin that gives weapons on NPCs, in loot containers and placed in
 the world a random paint that was made for that weapon. It uses the paints your installed
 mods already provide (material-swap weapon OMODs). No ESP, no RobCo Patcher, no code hooks.
 
@@ -14,7 +14,7 @@ play, it gives an unskinned weapon a chance to receive one of its paints:
   up).
 - **Containers:** when the container's cell attaches, when it loads, when you open it, and
   whenever a weapon is added to it by something other than you. A container whose contents
-  the game has not built yet is watched (checked about seven times a second) and handled as
+  the game has not built yet is watched at 150 ms intervals initially, then 300 and 600 ms, and handled as
   soon as the contents exist, so quick-looting is covered too.
 - **Vendors:** a vendor's stock is checked when the vendor loads or you talk to them
   (`SkinVendorStock`).
@@ -104,6 +104,7 @@ be yours once you put something into it again.
 | `RefreshWorldWeapons` | 0 | Test setting: ask the game to rebuild a world weapon's model after it gets a skin. |
 | `CompanionFactions` | `Fallout4.esm\|23C01` | Factions whose members are your companions. |
 | `DebugHeldWeapons` | 0 | Log whether the model of a held weapon includes its skin. |
+| `FrameBudgetUs` | 500 | Soft work budget per F4SE update in microseconds (100–5000). Active engine calls finish before yielding. |
 | `VerboseLog` | 0 | Log every skin found, every inventory looked at, and more. |
 
 Raising a chance later gives skins to more weapons; lowering it removes none.
@@ -118,6 +119,11 @@ that fit no weapon or more than four are listed individually. During play each a
 skin is logged with the paint's plugin, the weapon, who holds it and what made the plugin
 look. At every save one summary line says how often each trigger looked at something and
 how many skins came of it.
+
+The discovery line reports time spent reading files and matching skins separately.
+The queue summary at save time includes peak backlog, probe count and longest batch
+in microseconds. Warnings flush immediately. Routine logging flushes every three seconds
+while the main loop is active and at save time.
 
 ## Save data
 

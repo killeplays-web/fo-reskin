@@ -27,7 +27,9 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
-#include <thread>
+#include "../../shared/FramePump.h"
+#include "../../shared/WorkQueue.h"
+#include "../../shared/Timers.h"
 
 namespace
 {
@@ -59,7 +61,7 @@ namespace
     constexpr F4SE::PluginVersionData MakeVersionData() noexcept
     {
         F4SE::PluginVersionData data{};
-        data.pluginVersion = PackVersion(1, 2, 1);
+        data.pluginVersion = PackVersion(1, 3, 0);
         for (std::size_t i = 0; i < sizeof(kPluginName) - 1 && i < sizeof(data.name) - 1; ++i) {
             data.name[i] = kPluginName[i];
         }
@@ -77,7 +79,7 @@ namespace
         auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>((*logDirectory / "StuckActorFix.log").string(), true);
         auto log = std::make_shared<spdlog::logger>("stuck-actor-fix", std::move(sink));
         log->set_level(spdlog::level::info);
-        log->flush_on(spdlog::level::info);
+        log->flush_on(spdlog::level::warn);
         spdlog::set_default_logger(std::move(log));
         spdlog::set_pattern("[%H:%M:%S.%e] [%^%l%$] %v");
         return true;
@@ -228,6 +230,7 @@ namespace
             if (!effect->flags.any(RE::ActiveEffect::Flags::kInactive) &&
                 !effect->flags.any(RE::ActiveEffect::Flags::kDispelled)) {
                 scan.live = true;
+                break;
             }
         }
         return scan;
@@ -258,84 +261,34 @@ namespace
     constexpr std::array kRecheckSeconds{ 2, 6, 15 };
     constexpr std::size_t kMaxPending = 256;
 
-    struct Pending
+    struct Check
     {
-        std::uint32_t formID{ 0 };
-        Origin origin{ Origin::kLoaded };
-        std::uint8_t step{ 0 };
-        std::uint32_t generation{ 0 };
-        std::chrono::steady_clock::time_point due{};
+        Origin origin;
+        std::uint8_t step;
     };
 
     std::mutex g_pendingMutex;
-    std::vector<Pending> g_pending;
-    bool g_tickerRunning{ false };            // guarded by g_pendingMutex
-    std::atomic_uint32_t g_generation{ 0 };   // bumped on load/new game: drops queued work
+    WorkQueue<Check> g_checks;
+    Timers<Check> g_pending;
+    bool g_loading = false;
+    std::size_t g_peak = 0;
+    std::size_t g_batches = 0;
 
-    void QueueCheck(std::uint32_t a_formID, Origin a_origin, std::uint8_t a_step);
-
-    // Sleeps while re-checks are waiting and hands due ones to the main thread.
-    // Exits when nothing is waiting.
-    void TickerThread()
+    void QueueCheck(std::uint32_t id, Origin origin, std::uint8_t step)
     {
-        for (;;) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            std::vector<Pending> due;
-            {
-                const std::scoped_lock lock(g_pendingMutex);
-                const auto now = std::chrono::steady_clock::now();
-                const auto generation = g_generation.load();
-                for (auto it = g_pending.begin(); it != g_pending.end();) {
-                    if (it->generation != generation) {
-                        it = g_pending.erase(it);
-                    } else if (it->due <= now) {
-                        due.push_back(*it);
-                        it = g_pending.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-                if (g_pending.empty() && due.empty()) {
-                    g_tickerRunning = false;
-                    return;
-                }
-            }
-            for (const auto& item : due) {
-                QueueCheck(item.formID, item.origin, static_cast<std::uint8_t>(item.step + 1));
-            }
-        }
-    }
-
-    void ScheduleRecheck(std::uint32_t a_formID, Origin a_origin, std::uint8_t a_step)
-    {
-        if (a_step >= kRecheckSeconds.size()) {
+        if (!id || id == 0x14) {
             return;
         }
-        bool start = false;
-        {
-            const std::scoped_lock lock(g_pendingMutex);
-            for (const auto& item : g_pending) {
-                if (item.formID == a_formID) {
-                    return;  // already waiting
-                }
-            }
-            if (g_pending.size() >= kMaxPending) {
-                return;
-            }
-            Pending item;
-            item.formID = a_formID;
-            item.origin = a_origin;
-            item.step = a_step;
-            item.generation = g_generation.load();
-            item.due = std::chrono::steady_clock::now() + std::chrono::seconds(kRecheckSeconds[a_step]);
-            g_pending.push_back(item);
-            if (!g_tickerRunning) {
-                g_tickerRunning = true;
-                start = true;
-            }
-        }
-        if (start) {
-            std::thread(TickerThread).detach();
+        const std::scoped_lock lock(g_pendingMutex);
+        g_checks.push(id, Check{ origin, step }, origin != Origin::kLoaded);
+    }
+
+    void ScheduleRecheck(std::uint32_t id, Origin origin, std::uint8_t step)
+    {
+        const std::scoped_lock lock(g_pendingMutex);
+        if (step < kRecheckSeconds.size() && g_pending.size() < kMaxPending) {
+            g_pending.add(id, FramePump::Clock::now() + std::chrono::seconds(kRecheckSeconds[step]),
+                Check{ origin, static_cast<std::uint8_t>(step + 1) });
         }
     }
 
@@ -545,24 +498,46 @@ namespace
         spdlog::info("Resurrect hook installed (slot {:#x}, original {:#x}).", kResurrectSlot, current);
     }
 
-    // Engine events can arrive mid-load or on other threads; the work is done
-    // on F4SE's main-thread task queue and the actor is looked up again by
-    // form ID when it runs.
-    void QueueCheck(std::uint32_t a_formID, Origin a_origin, std::uint8_t a_step)
+    // Events only publish IDs. Resolve on the main thread and never hold
+    // the queue lock across an engine call, which can emit another event.
+    void Tick()
     {
-        const auto* tasks = F4SE::GetTaskInterface();
-        if (!tasks || a_formID == 0) {
-            return;
-        }
-        const auto generation = g_generation.load();
-        tasks->AddTask([a_formID, a_origin, a_step, generation]() {
-            if (generation != g_generation.load()) {
-                return;  // a save was loaded since this was queued
+        const auto start = FramePump::Clock::now();
+        const auto deadline = start + std::chrono::microseconds(250);
+        std::size_t remaining;
+        {
+            const std::scoped_lock lock(g_pendingMutex);
+            if (g_loading || (!g_checks.size() && !g_pending.ready(start))) {
+                return;
             }
+            for (unsigned i = 0; i < 16; ++i) {
+                const auto due = g_pending.take(start);
+                if (!due) {
+                    break;
+                }
+                g_checks.push(due->first, due->second, true);
+            }
+            g_peak = std::max(g_peak, g_checks.size());
+            remaining = std::min<std::size_t>(64, g_checks.size());
+        }
+        ++g_batches;
+        for (std::size_t i = 0; i < remaining; ++i) {
+            if (i && FramePump::Clock::now() >= deadline) {
+                break;
+            }
+            std::optional<std::pair<std::uint32_t, Check>> next;
+            {
+                const std::scoped_lock lock(g_pendingMutex);
+                if (g_loading || !(next = g_checks.pop())) {
+                    break;
+                }
+            }
+            const auto a_formID = next->first;
+            const auto [a_origin, a_step] = next->second;
             try {
                 auto* actor = RE::TESForm::GetFormByID<RE::Actor>(a_formID);
                 if (!actor) {
-                    return;
+                    continue;
                 }
                 if (a_origin == Origin::kLoaded && !g_hookAttempted && g_settings.resurrectHook &&
                     actor->GetFormType() == RE::ENUM_FORM_ID::kACHR &&
@@ -575,7 +550,7 @@ namespace
             } catch (...) {
                 spdlog::error("Actor {:08X} failed safely with an unknown exception.", a_formID);
             }
-        });
+        }
     }
 
     class DeathSink final : public RE::BSTEventSink<RE::TESDeathEvent>
@@ -640,6 +615,7 @@ namespace
             g_settings.resetRepairedActors, g_settings.resurrectHook,
             deathReady ? "on" : "UNAVAILABLE", loadedReady ? "on" : "UNAVAILABLE",
             g_settings.resurrectHook ? " The Resurrect hook installs when the first NPC loads." : "");
+        spdlog::default_logger()->flush();
     }
 
     void F4SEAPI MessageHandler(F4SE::MessagingInterface::Message* a_message)
@@ -653,11 +629,27 @@ namespace
             break;
         case F4SE::MessagingInterface::kPreLoadGame:
         case F4SE::MessagingInterface::kNewGame:
-            ++g_generation;  // drop work queued for the previous game
+        {
+            const std::scoped_lock lock(g_pendingMutex);
+            g_loading = a_message->type == F4SE::MessagingInterface::kPreLoadGame;
+            g_checks.clear();
+            g_pending.clear();
+            g_lastReset.clear();
+            g_batches = g_peak = 0;
             break;
+        }
+        case F4SE::MessagingInterface::kPostLoadGame:
+        {
+            const std::scoped_lock lock(g_pendingMutex);
+            g_loading = false;
+            break;
+        }
         case F4SE::MessagingInterface::kPreSaveGame:
             {
-                const auto corpses = g_corpsesCleaned.exchange(0);
+                if (g_settings.verboseLog) {
+                spdlog::info("Queue since load: {} batches, peak {} references.", g_batches, g_peak);
+            }
+            const auto corpses = g_corpsesCleaned.exchange(0);
                 const auto living = g_actorsRepaired.exchange(0);
                 if (corpses || living) {
                     spdlog::info("Since last save: cleaned {} corpses, repaired {} living actors{}.",
@@ -680,7 +672,7 @@ extern "C" DLLEXPORT bool F4SEAPI F4SEPlugin_Query(const F4SE::QueryInterface* a
     }
     a_info->infoVersion = F4SE::PluginInfo::kVersion;
     a_info->name = kPluginName;
-    a_info->version = 1;
+    a_info->version = PackVersion(1, 3, 0);
     return true;
 }
 
@@ -690,12 +682,17 @@ extern "C" DLLEXPORT bool F4SEAPI F4SEPlugin_Load(const F4SE::LoadInterface* a_f
         return false;
     }
     F4SE::Init(a_f4se);
+    const auto registrar = FramePump::GetRegistrar(a_f4se);
+    if (!registrar) {
+        return false;
+    }
 
     const auto* messaging = F4SE::GetMessagingInterface();
     if (!messaging || !messaging->RegisterListener(MessageHandler)) {
         spdlog::critical("Could not register the F4SE messaging listener.");
         return false;
     }
-    spdlog::info("Loaded. Waiting for game data.");
+    FramePump::Install<Tick>(registrar);
+    spdlog::info("StuckActorFix 1.3.0 loaded. Waiting for game data.");
     return true;
 }

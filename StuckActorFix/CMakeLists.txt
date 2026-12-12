@@ -8,7 +8,7 @@ if (DEFINED VCPKG_ROOT)
     set(VCPKG_TARGET_TRIPLET "x64-windows-static-md" CACHE STRING "" FORCE)
 endif()
 
-project(StuckActorFix VERSION 1.2.1 LANGUAGES CXX)
+project(StuckActorFix VERSION 1.3.0 LANGUAGES CXX)
 
 if (PROJECT_SOURCE_DIR STREQUAL PROJECT_BINARY_DIR)
     message(FATAL_ERROR "In-source builds are not supported.")

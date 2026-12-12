@@ -1,4 +1,4 @@
-// REW Universal Weapon Skin Randomizer 3.2.5
+// REW Universal Weapon Skin Randomizer 3.3.3
 //
 // Gives weapons on NPCs, in loot containers and placed in the world a random
 // paint (a material-swap OMOD) that was made for that weapon.
@@ -28,7 +28,7 @@
 //
 // No game code is hooked. All work runs on the main thread from F4SE's task
 // queue, triggered by the engine's cell-attach, object-loaded, activate,
-// container-changed, death and menu events, and by a timer for watched owners.
+// container-changed, death and menu events, and by scheduled inventory checks.
 
 #include "SkinRandomizer.h"
 
@@ -36,7 +36,10 @@
 
 #include <atomic>
 #include <chrono>
-#include <thread>
+#include "SkinMatching.h"
+#include "../shared/WorkQueue.h"
+#include "../shared/Timers.h"
+#include <functional>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -91,6 +94,12 @@ namespace
     std::uint32_t g_legendarySkinChance{ 80 };
     bool g_cosmeticOnly{ true };
     bool g_verboseLog{ false };
+    using Clock = std::chrono::steady_clock;
+    std::chrono::microseconds g_frameBudget{ 500 };
+    Clock::time_point g_deadline{};
+    std::uint64_t g_batches = 0, g_yields = 0, g_probes = 0;
+    std::size_t g_peakQueue = 0;
+    std::int64_t g_longestBatchUs = 0;
     bool g_allowUniversalSkins{ false };
     bool g_refreshHeldWeapons{ true };
     bool g_debugHeldWeapons{ false };
@@ -181,8 +190,6 @@ namespace
     // restored this plugin's co-save data (the seed). Hold them back until
     // kPostLoadGame.
     std::atomic_bool g_loadingSave{ false };
-    std::vector<RuntimeFormID> g_deferredReferences;
-    std::mutex g_deferredReferencesMutex;
 
     // Main thread only (task queue) ------------------------------------------
     // For each group of identical weapons in an inventory: how many copies it had,
@@ -196,25 +203,26 @@ namespace
     {
         std::uint32_t copies{ 0 };
         std::uint32_t skinned{ 0 };
+        bool resume{ false };
     };
     std::unordered_map<std::uint64_t, DecidedGroup> g_decidedCopies;
     std::unordered_set<RuntimeFormID> g_loggedUnmatchedWeapons;
     std::unordered_set<RuntimeFormID> g_skinnedWorldReferences;  // this session, for the log
     std::unordered_map<RuntimeFormID, std::uint64_t> g_stableIDs;
-    std::mutex g_mainStateMutex;  // only contended if the task queue is unavailable
+    std::mutex g_mainStateMutex;
 
     // References waiting to be looked at. Events only add to this list; one task
     // on the main thread works through it.
-    std::vector<std::pair<RuntimeFormID, Trigger>> g_pendingReferences;
-    std::unordered_set<RuntimeFormID> g_pendingSet;
-    bool g_drainQueued{ false };
-    // Inventories with stacked weapons that wait for a container menu to close.
+    WorkQueue<Trigger> g_pendingReferences;
     std::unordered_set<RuntimeFormID> g_waitingForMenuClose;
-    // Owners that had no inventory when they were looked at (a container nobody has
-    // looked into yet). A timer looks again until the game has built it. The number
-    // counts the timer ticks since the inventory appeared.
-    std::unordered_map<RuntimeFormID, std::uint32_t> g_watchedOwners;
-    bool g_watchTaskQueued{ false };
+    struct Watch
+    {
+        unsigned misses{ 0 };
+        unsigned checks{ 0 };
+    };
+    Timers<Watch> g_watchedOwners;
+    std::multimap<Clock::time_point, std::function<void()>> g_heldJobs;
+    unsigned g_diagnosedActors = 0;
     constexpr std::size_t kMaxWatchedOwners = 4096;
     std::mutex g_pendingMutex;
 
@@ -253,7 +261,6 @@ namespace
         if ((formID >> 24) == 0xFF) {
             return formID;
         }
-        const std::scoped_lock lock(g_mainStateMutex);
         if (const auto it = g_stableIDs.find(formID); it != g_stableIDs.end()) {
             return it->second;
         }
@@ -271,36 +278,13 @@ namespace
         return result;
     }
 
-    // Identifies one weapon instance: who holds it (or which world reference
-    // it is), which weapon it is, and which mods it has. Skins handed out by
-    // this plugin are left out, so the key is the same before and after.
-    [[nodiscard]] std::uint64_t InstanceKey(
-        const RE::TESForm* a_owner,
-        const RE::TESForm* a_weapon,
-        const RE::ExtraDataList* a_extra,
-        std::uint64_t a_salt = 0)
+    [[nodiscard]] std::uint64_t OwnerKey(const RE::TESForm* a_owner, std::uint64_t a_salt)
     {
         std::uint64_t key = Mix(g_seed.load() ^ 0x5245575F534B494Eull);
         key = Mix(key ^ StableID(a_owner));
         if (a_salt != 0) {
             // a vendor's restock day: new stock, new rolls
             key = Mix(key ^ a_salt ^ 0x56454E444F52ull);
-        }
-        key = Mix(key ^ StableID(a_weapon));
-
-        std::vector<std::uint64_t> mods;
-        if (const auto* instance = a_extra ? a_extra->GetByType<RE::BGSObjectInstanceExtra>() : nullptr) {
-            for (const auto& entry : SafeIndexData(instance)) {
-                if (g_skinOmods.contains(entry.objectID)) {
-                    continue;
-                }
-                const auto* mod = RE::TESForm::GetFormByID(entry.objectID);
-                mods.push_back(mod ? StableID(mod) : entry.objectID);
-            }
-        }
-        std::ranges::sort(mods);
-        for (const auto mod : mods) {
-            key = Mix(key ^ mod);
         }
         return key;
     }
@@ -408,6 +392,9 @@ namespace
                 spdlog::error("F4SE failed to write the list of inventories you have used.");
             }
             LogTriggerSummary();
+            spdlog::info("Queue since load: {} batches, {} yields, {} inventory probes, peak {} references, longest batch {} us.",
+                g_batches, g_yields, g_probes, g_peakQueue, g_longestBatchUs);
+            spdlog::default_logger()->flush();
         } catch (const std::exception& e) {
             spdlog::error("Failed to save plugin data: {}", e.what());
         } catch (...) {
@@ -983,6 +970,7 @@ namespace
         try {
             std::filesystem::create_directories(path.parent_path());
 
+            bool budgetSeen = false;
             bool normalSeen = false;
             bool legendarySeen = false;
             bool cosmeticSeen = false;
@@ -1030,7 +1018,14 @@ namespace
                 const auto valueEnd = line.find_first_of(";#", valueStart);
                 const auto value = line.substr(valueStart, valueEnd == std::string::npos ? valueEnd : valueEnd - valueStart);
 
-                if (key == "NormalSkinChance") {
+                if (key == "FrameBudgetUs") {
+                    budgetSeen = true;
+                    try {
+                        g_frameBudget = std::chrono::microseconds(std::clamp(std::stol(value), 100L, 5000L));
+                    } catch (...) {
+                        spdlog::warn("Invalid FrameBudgetUs, keeping {} us.", g_frameBudget.count());
+                    }
+                } else if (key == "NormalSkinChance") {
                     normalSeen = true;
                     g_normalSkinChance = ParseChance(value, 25);
                 } else if (key == "LegendarySkinChance") {
@@ -1116,9 +1111,12 @@ namespace
             input.close();
 
             // Append any missing settings without discarding comments or other settings.
-            if (!normalSeen || !legendarySeen || !cosmeticSeen || !verboseSeen || !universalSeen || !companionSeen || !refreshSeen || !debugSeen ||
+            if (!budgetSeen || !normalSeen || !legendarySeen || !cosmeticSeen || !verboseSeen || !universalSeen || !companionSeen || !refreshSeen || !debugSeen ||
                 !stackedSeen || !worldRefreshSeen || !vendorSeen || !cellSeen || !swappedSeen || !skipSeen) {
                 std::ofstream output(path, std::ios::app);
+                if (!budgetSeen) {
+                    output << "\n; Soft main-thread work budget in microseconds (100-5000).\nFrameBudgetUs=" << g_frameBudget.count() << "\n";
+                }
                 if (!normalSeen) {
                     output << "\n; Chance (0-100) for an eligible, unskinned ordinary weapon to receive a skin.\n";
                     output << "NormalSkinChance=" << g_normalSkinChance << "\n";
@@ -1225,6 +1223,7 @@ namespace
             spdlog::warn("Keyword {} was not found; every weapon will use NormalSkinChance.", kLegendaryAttachPoint);
         }
 
+        const auto started = Clock::now();
         // Read each loaded plugin's OMOD records for their target keywords.
         ReadStats stats;
         for (auto* file : handler->files) {
@@ -1242,16 +1241,15 @@ namespace
             "Read {} OMOD records from {} plugin files ({} files unreadable, {} compressed records skipped).",
             stats.records, stats.files, stats.unreadable, stats.compressed);
 
-        // Every keyword that at least one weapon carries, to explain paints
-        // that fit nothing.
-        std::unordered_set<const RE::BGSKeyword*> weaponKeywords;
+        const auto parsed = Clock::now();
+        SkinMatching::Index<RE::TESObjectWEAP, RE::BGSKeyword> weaponKeywords;
         for (auto* weapon : weapons) {
             if (!weapon) {
                 continue;
             }
             const auto& form = static_cast<const RE::BGSKeywordForm&>(*weapon);
             for (std::uint32_t i = 0; form.keywords && i < form.numKeywords; ++i) {
-                weaponKeywords.insert(form.keywords[i]);
+                weaponKeywords.add(form.keywords[i], weapon);
             }
         }
         std::map<std::string, std::uint32_t> keywordsNoWeaponHas;
@@ -1319,21 +1317,13 @@ namespace
                 continue;
             }
 
-            std::uint32_t matchedWeapons = 0;
-            std::vector<RE::TESObjectWEAP*> fits;
-            for (auto* weapon : weapons) {
-                if (!weapon || !WeaponHasAttachPoint(attachPoint, *weapon)) {
-                    continue;
-                }
-                const bool hasAll = std::ranges::all_of(targets->keywords, [weapon](const RE::BGSKeyword* a_keyword) {
-                    return WeaponHasKeyword(*weapon, a_keyword);
-                });
-                if (!hasAll) {
-                    continue;
-                }
-                ++matchedWeapons;
-                fits.push_back(weapon);
-            }
+            auto fits = weaponKeywords.match(attachPoint, targets->keywords, [&](RE::TESObjectWEAP* weapon) {
+                return WeaponHasAttachPoint(attachPoint, *weapon) &&
+                    std::ranges::all_of(targets->keywords, [weapon](const RE::BGSKeyword* keyword) {
+                        return WeaponHasKeyword(*weapon, keyword);
+                    });
+            });
+            auto matchedWeapons = static_cast<std::uint32_t>(fits.size());
             if (matchedWeapons > kUniversalSkinWeapons && !g_allowUniversalSkins) {
                 // Fits many weapons by keyword: keep only those whose materials it really swaps.
                 const auto sources = SwappedMaterials(data);
@@ -1469,6 +1459,10 @@ namespace
         }
 
         g_targetsByFile.clear();  // only needed during discovery
+        spdlog::info("Discovery: files {} ms, matching and filters {} ms, {} cached rules reused, {} candidate tests.",
+            std::chrono::duration_cast<std::chrono::milliseconds>(parsed - started).count(),
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - parsed).count(),
+            weaponKeywords.hits, weaponKeywords.tested);
     }
 
     // ---- what a weapon instance already has ------------------------------------
@@ -1485,12 +1479,8 @@ namespace
         std::size_t parts{ 0 };
     };
 
-    // Counts weapons left alone because their parts were not built yet; logged once.
-    std::atomic<std::uint64_t> g_partlessSkips{ 0 };
-
-    // Weapons seen without parts, by holder and weapon: logged when seen (first 60), and
-    // again once when one of them is later found with its parts built.
-    std::mutex g_partlessMutex;
+    // Diagnostics only. Track the first 60 distinct pairs in each session.
+    std::size_t g_partlessLogged = 0;
     std::unordered_set<std::uint64_t> g_partlessSeen;
 
     [[nodiscard]] std::uint64_t PartlessKey(const RE::TESForm* a_owner, const RE::TESObjectWEAP* a_weapon)
@@ -1505,16 +1495,10 @@ namespace
         const RE::ExtraDataList* a_extra,
         std::string_view a_where)
     {
-        const auto n = g_partlessSkips.fetch_add(1);
-        {
-            const std::scoped_lock lock(g_partlessMutex);
-            if (!g_partlessSeen.insert(PartlessKey(a_owner, a_weapon)).second) {
-                return;   // this holder and weapon were logged already
-            }
-        }
-        if (n >= 60) {
+        if (g_partlessLogged >= 60 || !g_partlessSeen.insert(PartlessKey(a_owner, a_weapon)).second) {
             return;
         }
+        ++g_partlessLogged;
         // What the weapon's mod list looks like: missing (normal before the default
         // template is applied) or present but holding no parts (already broken).
         std::string state = "no mod list yet";
@@ -1542,17 +1526,14 @@ namespace
 
     void NotePartsBuilt(const RE::TESForm* a_owner, const RE::TESObjectWEAP* a_weapon)
     {
-        {
-            const std::scoped_lock lock(g_partlessMutex);
-            if (g_partlessSeen.empty() || g_partlessSeen.erase(PartlessKey(a_owner, a_weapon)) == 0) {
-                return;
-            }
+        if (g_partlessSeen.empty() || !g_partlessSeen.erase(PartlessKey(a_owner, a_weapon))) {
+            return;
         }
         spdlog::info("Weapon {:08X} in {:08X}, seen earlier without parts, now has its parts.",
             a_weapon ? a_weapon->GetFormID() : 0, a_owner ? a_owner->GetFormID() : 0);
     }
 
-    [[nodiscard]] AttachedMods InspectAttachedMods(const RE::ExtraDataList* a_extra)
+    [[nodiscard]] AttachedMods InspectAttachedMods(const RE::ExtraDataList* a_extra, std::uint64_t* a_key = nullptr)
     {
         AttachedMods result;
         if (!a_extra) {
@@ -1569,17 +1550,25 @@ namespace
             return result;
         }
 
+        std::vector<std::uint64_t> mods;
         for (const auto& entry : SafeIndexData(objectInstance)) {
-            if (g_materialSwapOmods.contains(entry.objectID)) {
+            const bool swap = g_materialSwapOmods.contains(entry.objectID);
+            if (swap) {
                 result.hasSkin = true;
                 if (result.skinMod == 0 || entry.disabled == 0) {
                     result.skinMod = entry.objectID;
                 }
             }
-            if (entry.disabled != 0) {
+            // Disabled mods still contribute to the original deterministic key.
+            const bool identity = a_key && !g_skinOmods.contains(entry.objectID);
+            if (!identity && entry.disabled != 0) {
                 continue;
             }
-            const auto* mod = RE::TESForm::GetFormByID<RE::BGSMod::Attachment::Mod>(entry.objectID);
+            auto* form = RE::TESForm::GetFormByID(entry.objectID);
+            if (identity) {
+                mods.push_back(form ? StableID(form) : entry.objectID);
+            }
+            const auto* mod = form && entry.disabled == 0 ? form->As<RE::BGSMod::Attachment::Mod>() : nullptr;
             if (!mod) {
                 continue;
             }
@@ -1589,10 +1578,16 @@ namespace
             }
             if (g_legendaryAttachPoint && attachPoint == g_legendaryAttachPoint) {
                 result.legendary = true;
-            } else if (!g_materialSwapOmods.contains(entry.objectID)) {
+            } else if (!swap) {
                 ++result.parts;
             }
             result.occupiedAttachPoints.push_back(attachPoint);
+        }
+        if (a_key) {
+            std::ranges::sort(mods);
+            for (const auto mod : mods) {
+                *a_key = Mix(*a_key ^ mod);
+            }
         }
         return result;
     }
@@ -1634,7 +1629,8 @@ namespace
         const std::vector<SkinCandidate>& a_candidates,
         bool& a_legendary)
     {
-        const auto attached = InspectAttachedMods(a_extra);
+        auto key = Mix(OwnerKey(a_owner, 0) ^ StableID(a_weapon));
+        const auto attached = InspectAttachedMods(a_extra, &key);
         a_legendary = attached.legendary;
         if (attached.hasSkin) {
             return nullptr;
@@ -1653,7 +1649,6 @@ namespace
         if (eligible.empty()) {
             return nullptr;
         }
-        const auto key = InstanceKey(a_owner, a_weapon, a_extra);
         const auto chance = attached.legendary ? g_legendarySkinChance : g_normalSkinChance;
         if (!RollForSkin(key, chance)) {
             return nullptr;
@@ -1866,31 +1861,23 @@ namespace
 
     void QueueHeldWeaponDiagnosis(RuntimeFormID a_actorID, RuntimeFormID a_weaponID, RuntimeFormID a_modID)
     {
-        static std::atomic_uint32_t actors{ 0 };
-        if (actors.fetch_add(1) >= 12) {
-            return;  // enough samples; keeps the log and the waiting threads small
+        if (g_diagnosedActors >= 12) {
+            return;
         }
+        ++g_diagnosedActors;
         for (const int seconds : { 0, 2, 6, 15, 40 }) {
-            std::thread([=]() {
-                std::this_thread::sleep_for(std::chrono::seconds(seconds));
-                if (const auto* tasks = F4SE::GetTaskInterface()) {
-                    const auto label = fmt::format("+{}s", seconds);
-                    tasks->AddTask([=]() {
-                        RunGuarded("Held weapon diagnosis", [&] { LogHeldWeaponState(a_actorID, a_weaponID, a_modID, label.c_str()); });
-                    });
-                }
-            }).detach();
+            g_heldJobs.emplace(Clock::now() + std::chrono::seconds(seconds), [=]() {
+                const auto label = fmt::format("+{}s", seconds);
+                LogHeldWeaponState(a_actorID, a_weaponID, a_modID, label.c_str());
+            });
         }
     }
 
     void QueueHeldWeaponRefresh(RuntimeFormID a_actorID, RuntimeFormID a_weaponID, RuntimeFormID a_modID)
     {
-        if (const auto* tasks = F4SE::GetTaskInterface()) {
-            // a little later, never inside the call that just changed the inventory
-            tasks->AddTask([a_actorID, a_weaponID, a_modID]() {
-                RunGuarded("Held weapon refresh", [&] { RefreshHeldWeapon(a_actorID, a_weaponID, a_modID); });
-            });
-        }
+        g_heldJobs.emplace(Clock::now(), [=]() {
+            RefreshHeldWeapon(a_actorID, a_weaponID, a_modID);
+        });
     }
 
     // ---- inventories (NPCs and containers) ------------------------------------
@@ -1930,7 +1917,8 @@ namespace
         RuntimeFormID weaponID{ 0 };
         bool legendary{ false };
         std::uint32_t copies{ 0 };                    // with and without a skin
-        std::vector<RuntimeFormID> existingSkins;     // one entry per copy that has a skin
+        std::uint32_t skinned{ 0 };
+        std::unordered_map<RuntimeFormID, std::uint32_t> existingSkins;
         std::vector<const SkinCandidate*> eligible;   // skins an unskinned copy can take
         std::vector<Slot> unskinned;
     };
@@ -1944,6 +1932,7 @@ namespace
         std::uint32_t& a_inspected,
         std::uint64_t a_salt)
     {
+        const auto ownerKey = OwnerKey(std::addressof(a_owner), a_salt);
         std::vector<WeaponGroup> groups;
         std::unordered_map<std::uint64_t, std::size_t> groupIndex;
 
@@ -1956,14 +1945,18 @@ namespace
                     continue;
                 }
 
+                const auto weaponKey = Mix(ownerKey ^ StableID(weapon));
                 std::uint32_t stackID = 0;
                 for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get(), ++stackID) {
                     if (stack->count == 0) {
                         continue;
                     }
                     const auto* extra = stack->extra.get();
-                    const auto attached = InspectAttachedMods(extra);
-                    const auto key = InstanceKey(std::addressof(a_owner), weapon, extra, a_salt);
+                    auto key = weaponKey;
+                    const auto attached = InspectAttachedMods(extra, &key);
+                    if (!a_firstPass && !a_activeGroups.contains(key)) {
+                        continue;
+                    }
 
                     const auto [it, inserted] = groupIndex.try_emplace(key, groups.size());
                     if (inserted) {
@@ -1976,7 +1969,8 @@ namespace
                     a_inspected += stack->count;
 
                     if (attached.hasSkin) {
-                        group.existingSkins.insert(group.existingSkins.end(), stack->count, attached.skinMod);
+                        group.skinned += stack->count;
+                        group.existingSkins[attached.skinMod] += stack->count;
                     } else if (attached.parts == 0) {
                         // Parts not built yet (see ChooseSkin): leave it, a later trigger looks again.
                         NotePartlessSkip(std::addressof(a_owner), weapon, extra, "the inventory of");
@@ -1993,19 +1987,21 @@ namespace
         }
 
         std::vector<PlannedSkin> plan;
-        for (const auto& group : groups) {
+        for (auto& group : groups) {
             if (group.unskinned.empty() || group.eligible.empty()) {
                 continue;
             }
+            bool resumed = false;
             if (a_firstPass) {
                 // Decided again only when the group has grown, or was replaced
                 // (same size, fewer skins). A new group has no copies recorded.
                 const std::scoped_lock lock(g_mainStateMutex);
                 auto& decided = g_decidedCopies[group.key];
-                const auto skinned = static_cast<std::uint32_t>(group.existingSkins.size());
+                const auto skinned = group.skinned;
                 const bool grown = group.copies > decided.copies;
                 const bool replaced = group.copies == decided.copies && skinned < decided.skinned;
-                if (!grown && !replaced) {
+                resumed = decided.resume && group.copies == decided.copies && skinned == decided.skinned;
+                if (!grown && !replaced && !resumed) {
                     continue;
                 }
                 decided = { group.copies, skinned };
@@ -2027,23 +2023,9 @@ namespace
 
             // A copy that already has a skin uses up a roll: the roll for that same skin
             // if there is one, otherwise any roll.
-            std::uint32_t unmatched = 0;
-            for (const auto existing : group.existingSkins) {
-                const auto match = std::ranges::find_if(wanted, [existing](const RE::BGSMod::Attachment::Mod* a_mod) {
-                    return a_mod && a_mod->GetFormID() == existing;
-                });
-                if (match != wanted.end()) {
-                    wanted.erase(match);
-                } else {
-                    ++unmatched;
-                }
-            }
-            while (unmatched > 0 && !wanted.empty()) {
-                wanted.pop_back();
-                --unmatched;
-            }
+            SkinMatching::Consume(wanted, group.existingSkins, group.skinned);
 
-            if (a_firstPass) {
+            if (a_firstPass && !resumed) {
                 // for the log summary: unskinned copies rolled, and how many won
                 std::uint32_t rolledNow = 0;
                 for (const auto& slot : group.unskinned) {
@@ -2056,9 +2038,15 @@ namespace
 
             std::size_t next = 0;
             for (const auto& slot : group.unskinned) {
-                for (std::uint32_t i = 0; i < slot.count && next < wanted.size(); ++i) {
+                // A split invalidates subsequent writes to this stack. Keep
+                // just its first choice and rebuild after the engine write.
+                if (next < wanted.size() && (slot.count == 1 || g_skinStackedWeapons)) {
                     plan.push_back({ group.key, slot.object, group.weaponID, slot.stackID, slot.count,
-                        wanted[next++], group.legendary, slot.equipped });
+                        wanted[next], group.legendary, slot.equipped });
+                }
+                next += slot.count;
+                if (next >= wanted.size()) {
+                    break;
                 }
             }
         }
@@ -2069,13 +2057,27 @@ namespace
     [[nodiscard]] std::uint32_t CountWithMod(
         RE::BGSInventoryList& a_list,
         const RE::TESBoundObject* a_object,
-        RuntimeFormID a_modID)
+        RuntimeFormID a_modID,
+        const PlannedSkin* a_plan = nullptr, bool* a_valid = nullptr)
     {
         std::uint32_t total = 0;
         RE::BSAutoReadLock lock{ a_list.rwLock };
         for (auto& item : a_list.data) {
             if (item.object != a_object) {
                 continue;
+            }
+            if (a_plan && a_valid) {
+                const auto* target = FindStack(item, a_plan->stackID);
+                if (!target || target->count != a_plan->stackCount) {
+                    return 0;
+                }
+                const auto attached = InspectAttachedMods(target->extra.get());
+                if (attached.hasSkin || !attached.parts ||
+                    std::ranges::find(attached.occupiedAttachPoints, GetAttachPointKeyword(*a_plan->mod)) !=
+                        attached.occupiedAttachPoints.end()) {
+                    return 0;
+                }
+                *a_valid = true;
             }
             for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get()) {
                 const auto* extra = stack->extra.get();
@@ -2092,20 +2094,6 @@ namespace
             }
         }
         return total;
-    }
-
-    // The stack is still what the plan saw: same size, no skin.
-    [[nodiscard]] bool StackIsAsPlanned(RE::BGSInventoryList& a_list, const PlannedSkin& a_planned)
-    {
-        RE::BSAutoReadLock lock{ a_list.rwLock };
-        for (auto& item : a_list.data) {
-            if (item.object != a_planned.object) {
-                continue;
-            }
-            const auto* stack = FindStack(item, a_planned.stackID);
-            return stack && stack->count == a_planned.stackCount && !InspectAttachedMods(stack->extra.get()).hasSkin;
-        }
-        return false;
     }
 
     // A menu that lists another inventory is open. Splitting a stack under it could leave
@@ -2165,7 +2153,7 @@ namespace
         if (!list) {
             const std::scoped_lock lock(g_pendingMutex);
             if (g_watchedOwners.size() < kMaxWatchedOwners) {
-                g_watchedOwners.try_emplace(referenceID, 0u);
+                g_watchedOwners.add(referenceID, Clock::now() + ProbeDelay(0), Watch{});
             }
             return;
         }
@@ -2174,7 +2162,7 @@ namespace
         if (vendorStock && g_verboseLog) {
             spdlog::info("Vendor container {:08X}: last restock day {}.", referenceID, restockDay);
         }
-        constexpr int kMaxPasses = 64;
+        constexpr int kMaxPasses = 4;
         const char* ownerKind = isActor ? "actor" : "container";
         std::unordered_set<std::uint64_t> activeGroups;
         std::unordered_set<std::uint64_t> undecidedGroups;  // to be looked at again next time
@@ -2208,6 +2196,10 @@ namespace
             bool again = false;
             std::unordered_set<const RE::TESBoundObject*> splitThisPass;
             for (const auto& planned : plan) {
+                if (appliedSkins > 0 && Clock::now() >= g_deadline) {
+                    again = true;
+                    break;
+                }
                 if (!activeGroups.contains(planned.groupKey)) {
                     continue;  // given up on, or waiting, earlier in this pass
                 }
@@ -2227,13 +2219,14 @@ namespace
                         continue;
                     }
                 }
-                if (!StackIsAsPlanned(*list, planned)) {
-                    again = true;  // the inventory changed under us: read it again
+                const auto modID = planned.mod->GetFormID();
+                bool valid = false;
+                const auto before = CountWithMod(*list, planned.object, modID, &planned, &valid);
+                if (!valid) {
+                    again = true;
                     continue;
                 }
 
-                const auto modID = planned.mod->GetFormID();
-                const auto before = CountWithMod(*list, planned.object, modID);
                 bool success = false;
                 RE::BGSInventoryItem::CheckStackIDFunctor compare(planned.stackID);
                 // Attach index 0, as Papyrus AttachMod/AttachModToInventoryItem use.
@@ -2278,6 +2271,7 @@ namespace
                 } else {
                     // Do not try this group again in this check; the next check may.
                     activeGroups.erase(planned.groupKey);
+                    undecidedGroups.insert(planned.groupKey);
                     spdlog::warn(
                         "Engine did not attach skin OMOD {:08X} to inventory weapon {:08X} ({} {:08X}).",
                         modID,
@@ -2288,7 +2282,7 @@ namespace
             }
 
             unfinished = again;
-            if (!again) {
+            if (!again || Clock::now() >= g_deadline) {
                 break;
             }
         }
@@ -2305,7 +2299,9 @@ namespace
                 }
             }
             for (const auto key : undecidedGroups) {
-                g_decidedCopies.erase(key);
+                if (auto it = g_decidedCopies.find(key); it != g_decidedCopies.end()) {
+                    it->second.resume = true;
+                }
             }
         }
         if (unfinished && appliedSkins > 0) {
@@ -2460,90 +2456,42 @@ namespace
         }
         g_currentTrigger = a_trigger;
         ++g_triggerCounts[static_cast<std::size_t>(a_trigger)].looks;
-        RunGuarded("World weapon skin pass", [&] { ProcessWorldWeaponReference(reference); });
-        RunGuarded("Inventory skin pass", [&] { ProcessInventoryOwner(reference); });
-        if (g_skinVendorStock) {
-            RunGuarded("Vendor stock", [&] { QueueVendorChest(reference); });
+        const bool actor = reference->GetFormType() == RE::ENUM_FORM_ID::kACHR;
+        const auto* base = reference->GetObjectReference();
+        if (actor || (base && base->GetFormType() == RE::ENUM_FORM_ID::kCONT)) {
+            RunGuarded("Inventory skin pass", [&] { ProcessInventoryOwner(reference); });
+            if (actor && g_skinVendorStock) {
+                RunGuarded("Vendor stock", [&] { QueueVendorChest(reference); });
+            }
+        } else if (base && base->GetFormType() == RE::ENUM_FORM_ID::kWEAP) {
+            RunGuarded("World weapon skin pass", [&] { ProcessWorldWeaponReference(reference); });
         }
     }
 
-    // Engine events can arrive mid-load or on other threads. The work is done
-    // on F4SE's main-thread task queue, and the reference is looked up again
-    // by form ID when it runs.
-    void DrainPendingReferences()
-    {
-        std::vector<std::pair<RuntimeFormID, Trigger>> pending;
-        {
-            const std::scoped_lock lock(g_pendingMutex);
-            pending.swap(g_pendingReferences);
-            g_pendingSet.clear();
-            g_drainQueued = false;
-        }
-        for (const auto& [formID, trigger] : pending) {
-            ProcessReference(formID, trigger);
-        }
-    }
-
-    // Several events for the same reference in one frame are looked at once.
     void QueueReference(RuntimeFormID a_formID, Trigger a_trigger)
     {
-        if (a_formID == 0) {
+        if (!a_formID) {
             return;
         }
-        const auto* tasks = F4SE::GetTaskInterface();
-        if (!tasks) {
-            ProcessReference(a_formID, a_trigger);
-            return;
-        }
-        bool startDrain = false;
-        {
-            const std::scoped_lock lock(g_pendingMutex);
-            if (!g_pendingSet.insert(a_formID).second) {
-                return;
-            }
-            g_pendingReferences.emplace_back(a_formID, a_trigger);
-            startDrain = !g_drainQueued;
-            g_drainQueued = true;
-        }
-        if (startDrain) {
-            tasks->AddTask([]() { DrainPendingReferences(); });
-        }
+        const std::scoped_lock lock(g_pendingMutex);
+        const bool urgent = a_trigger == Trigger::kActivated || a_trigger == Trigger::kItemAdded ||
+            a_trigger == Trigger::kDeath || a_trigger == Trigger::kMenuClosed || a_trigger == Trigger::kWatched;
+        g_pendingReferences.push(a_formID, g_loadingSave ? Trigger::kSaveLoaded : a_trigger, urgent);
     }
 
+    // The queue accepts and coalesces IDs during load but cannot run until
+    // the co-save seed and ownership data are restored.
     void ProcessDeferredReferences(const char* a_reason)
     {
-        std::vector<RuntimeFormID> deferred;
+        std::size_t count;
         {
-            const std::scoped_lock lock(g_deferredReferencesMutex);
-            deferred.swap(g_deferredReferences);
+            const std::scoped_lock lock(g_pendingMutex);
+            count = g_pendingReferences.size();
             g_loadingSave = false;
         }
-        if (!g_initialized) {
-            return;
+        if (count) {
+            spdlog::info("{}: checking {} references that loaded with the save.", a_reason, count);
         }
-        std::ranges::sort(deferred);
-        const auto [first, last] = std::ranges::unique(deferred);
-        deferred.erase(first, last);
-        if (!deferred.empty()) {
-            spdlog::info("{}: checking {} references that loaded with the save.", a_reason, deferred.size());
-        }
-        for (const auto formID : deferred) {
-            QueueReference(formID, Trigger::kSaveLoaded);
-        }
-    }
-
-    // While a save is loading the reference is kept for later (see g_loadingSave).
-    void QueueOrDefer(RuntimeFormID a_formID, Trigger a_trigger)
-    {
-        if (g_loadingSave) {
-            const std::scoped_lock lock(g_deferredReferencesMutex);
-            // re-check under the lock: the load may just have finished
-            if (g_loadingSave) {
-                g_deferredReferences.push_back(a_formID);
-                return;
-            }
-        }
-        QueueReference(a_formID, a_trigger);
     }
 
     class ObjectLoadedSink final : public RE::BSTEventSink<RE::TESObjectLoadedEvent>
@@ -2559,10 +2507,10 @@ namespace
             if (!a_event.loaded) {
                 // unloaded: nobody can look into it now
                 const std::scoped_lock lock(g_pendingMutex);
-                g_watchedOwners.erase(a_event.formID);
+                g_watchedOwners.cancel(a_event.formID);
                 return RE::BSEventNotifyControl::kContinue;
             }
-            QueueOrDefer(a_event.formID, Trigger::kLoaded);
+            QueueReference(a_event.formID, Trigger::kLoaded);
             return RE::BSEventNotifyControl::kContinue;
         }
     };
@@ -2605,7 +2553,7 @@ namespace
                 }
             }
             for (const auto formID : found) {
-                QueueOrDefer(formID, Trigger::kCellAttach);
+                QueueReference(formID, Trigger::kCellAttach);
             }
             return RE::BSEventNotifyControl::kContinue;
         }
@@ -2718,96 +2666,112 @@ namespace
     MenuSink g_menuSink;
     CellAttachSink g_cellAttachSink;
 
-    void ForgetSessionState()
+    void ForgetSessionState(bool loading)
     {
         {
             const std::scoped_lock lock(g_mainStateMutex);
             g_decidedCopies.clear();
+            g_loggedUnmatchedWeapons.clear();
+            g_skinnedWorldReferences.clear();
+            g_stableIDs.clear();
         }
+        g_partlessSeen.clear();
+        g_partlessLogged = g_diagnosedActors = 0;
+        g_heldJobs.clear();
+        g_batches = g_yields = g_probes = 0;
+        g_peakQueue = 0;
+        g_longestBatchUs = 0;
         const std::scoped_lock lock(g_pendingMutex);
+        if (loading || !g_loadingSave) {
+            g_pendingReferences.clear();
+        }
+        g_loadingSave = loading;
         g_waitingForMenuClose.clear();
         g_watchedOwners.clear();
     }
 
-    // ---- owners without an inventory yet ---------------------------------------
-
-    // Main thread. Looks at every watched owner whose inventory the game has built
-    // by now: at once, and again about half a second and one and a half seconds
-    // later in case the game was still filling it.
-    void CheckWatchedOwners()
+    // Probe only due forms. Never retain engine pointers across callbacks.
+    void ProbeOwner(RuntimeFormID id, Watch watch, Clock::time_point now)
     {
-        std::vector<RuntimeFormID> watched;
-        {
-            const std::scoped_lock lock(g_pendingMutex);
-            g_watchTaskQueued = false;
-            watched.reserve(g_watchedOwners.size());
-            for (const auto& entry : g_watchedOwners) {
-                watched.push_back(entry.first);
-            }
-        }
-        if (!g_initialized || g_loadingSave) {
+        ++g_probes;
+        auto* ref = RE::TESForm::GetFormByID<RE::TESObjectREFR>(id);
+        if (!ref || ref->IsDeleted()) {
             return;
         }
-
-        std::vector<RuntimeFormID> ready;
-        std::vector<RuntimeFormID> gone;
-        for (const auto formID : watched) {
-            auto* reference = RE::TESForm::GetFormByID<RE::TESObjectREFR>(formID);
-            if (!reference || reference->IsDeleted()) {
-                gone.push_back(formID);
-            } else if (reference->inventoryList) {
-                ready.push_back(formID);
+        const bool ready = ref->inventoryList != nullptr;
+        const std::scoped_lock lock(g_pendingMutex);
+        if (ready) {
+            g_pendingReferences.push(id, Trigger::kWatched, true);
+            if (++watch.checks < 3) {
+                g_watchedOwners.add(id, now + std::chrono::milliseconds(watch.checks == 1 ? 450 : 1050), watch);
             }
-        }
-
-        std::vector<RuntimeFormID> lookNow;
-        {
-            const std::scoped_lock lock(g_pendingMutex);
-            for (const auto formID : gone) {
-                g_watchedOwners.erase(formID);
-            }
-            for (const auto formID : ready) {
-                const auto it = g_watchedOwners.find(formID);
-                if (it == g_watchedOwners.end()) {
-                    continue;
-                }
-                const auto tick = it->second++;
-                if (tick == 0 || tick == 3 || tick == 10) {
-                    lookNow.push_back(formID);
-                }
-                if (tick >= 10) {
-                    g_watchedOwners.erase(it);
-                }
-            }
-        }
-        for (const auto formID : lookNow) {
-            ProcessReference(formID, Trigger::kWatched);
+        } else {
+            watch.misses = std::min(8u, watch.misses + 1);
+            g_watchedOwners.add(id, now + ProbeDelay(watch.misses), watch);
         }
     }
 
-    void StartWatchTimer()
+    void DrainPendingReferences()
     {
-        std::thread([]() {
-            for (;;) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                if (!g_initialized || g_loadingSave) {
-                    continue;
-                }
+        const auto start = Clock::now();
+        g_deadline = start + g_frameBudget;
+        std::size_t remaining;
+        {
+            const std::scoped_lock lock(g_pendingMutex);
+            remaining = g_pendingReferences.size();
+            if (!remaining && !g_watchedOwners.ready(start) && (g_heldJobs.empty() || g_heldJobs.begin()->first > start)) {
+                return;
+            }
+        }
+        g_peakQueue = std::max(g_peakQueue, remaining);
+        // Snapshot the count so a continuation cannot consume the whole
+        // callback when there is only one large pile.
+        const bool capped = remaining > 96;
+        remaining = std::min<std::size_t>(remaining, 96);
+        unsigned probes = 0;
+        unsigned jobs = 0;
+        for (;;) {
+            bool worked = false;
+            if (jobs < 4 && !g_heldJobs.empty() && g_heldJobs.begin()->first <= start) {
+                auto job = g_heldJobs.extract(g_heldJobs.begin());
+                RunGuarded("Held weapon", job.mapped());
+                ++jobs;
+                worked = true;
+            }
+            if (remaining && (!worked || Clock::now() < g_deadline)) {
+                std::optional<std::pair<RuntimeFormID, Trigger>> next;
                 {
                     const std::scoped_lock lock(g_pendingMutex);
-                    if (g_watchedOwners.empty() || g_watchTaskQueued) {
-                        continue;
-                    }
-                    g_watchTaskQueued = true;
+                    next = g_pendingReferences.pop();
                 }
-                if (const auto* tasks = F4SE::GetTaskInterface()) {
-                    tasks->AddTask([]() { RunGuarded("Watched inventories", [] { CheckWatchedOwners(); }); });
-                } else {
-                    const std::scoped_lock lock(g_pendingMutex);
-                    g_watchTaskQueued = false;
+                --remaining;
+                if (next) {
+                    ProcessReference(next->first, next->second);
+                    worked = true;
                 }
             }
-        }).detach();
+            if (probes < 64 && (!worked || Clock::now() < g_deadline)) {
+                std::optional<std::pair<RuntimeFormID, Watch>> probe;
+                {
+                    const std::scoped_lock lock(g_pendingMutex);
+                    probe = g_watchedOwners.take(start);
+                }
+                if (probe) {
+                    ProbeOwner(probe->first, probe->second, start);
+                    ++probes;
+                    worked = true;
+                }
+            }
+            if (!worked || g_loadingSave || Clock::now() >= g_deadline) {
+                break;
+            }
+        }
+        ++g_batches;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start);
+        g_longestBatchUs = std::max<std::int64_t>(g_longestBatchUs, elapsed.count());
+        if (elapsed >= g_frameBudget || remaining || capped) {
+            ++g_yields;
+        }
     }
 
     // The stock containers of all vendor factions, known from the start.
@@ -2900,7 +2864,7 @@ void SkinRandomizer::OnGameDataReady()
     if (g_skinVendorStock) {
         RunGuarded("Vendor containers", [] { CollectVendorChests(); });
     }
-    StartWatchTimer();
+    spdlog::info("Main-thread work budget: {} us per task pump.", g_frameBudget.count());
     bool menus = false;
     if (auto* ui = RE::UI::GetSingleton()) {
         ui->RegisterSink<RE::MenuOpenCloseEvent>(std::addressof(g_menuSink));
@@ -2926,15 +2890,22 @@ void SkinRandomizer::OnGameDataReady()
         changed ? "on" : "OFF",
         death ? "on" : "OFF",
         menus ? "on" : "OFF");
+    spdlog::default_logger()->flush();
     if (!changed) {
         spdlog::warn("Without container-changed events the plugin cannot tell which inventories are yours.");
     }
 }
 
+void SkinRandomizer::Tick()
+{
+    if (g_initialized && !g_loadingSave) {
+        DrainPendingReferences();
+    }
+}
+
 void SkinRandomizer::OnPreLoadGame()
 {
-    g_loadingSave = true;
-    ForgetSessionState();
+    ForgetSessionState(true);
 }
 
 void SkinRandomizer::OnPostLoadGame()
@@ -2944,6 +2915,6 @@ void SkinRandomizer::OnPostLoadGame()
 
 void SkinRandomizer::OnNewGame()
 {
-    ForgetSessionState();
+    ForgetSessionState(false);
     ProcessDeferredReferences("New game");
 }

@@ -250,3 +250,16 @@ holder's base object and cell with their plugins, and whether the weapon has no 
 (normal before the game builds it) or a mod list that holds no parts (already broken before REW
 saw it). When one of those weapons is later found with its parts built, that is logged too. This
 tells apart weapons the game builds later from weapons a plugin or another mod placed broken.
+
+## Version 3.3.3 and StuckActorFix 1.3.0
+
+- Includes the 3.2.5 partless checks. Discovery indexes target keywords and caches ordered
+  matches before the per-paint material filter. The diagnostic set tracks at most 60 pairs.
+- Both DLLs use the F4SE v2 recurring task callback (F4SE 0.7.9). They coalesce pending
+  references, prioritize interaction events, and retire timers on save changes.
+- The randomizer uses a 500 microsecond soft budget and up to 96 queued references and
+  64 due inventory probes per update. StuckActorFix uses 250 microseconds and 64 references.
+  An individual game operation can exceed the budget.
+- CI runs portable C++20 tests for matching order, stack accounting, queue promotion and
+  timer cancellation. In-game checks still needed for quick-loot timing, huge stacks,
+  held models, save transitions and NPC recovery.

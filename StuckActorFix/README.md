@@ -76,6 +76,10 @@ values before and after, and totals at each save.
 
 ## Changes
 
+- 1.3.0 batches duplicate load events, prioritizes death and revival checks and
+  schedules delayed checks on the main thread. Up to 64 references are handled
+  per F4SE update with a soft 250 microsecond budget. Build from the full checkout
+  so the shared headers are available.
 - 1.2.1: a paralysis value below zero is no longer treated as stuck. 1.2.0 "repaired" and
   disabled/enabled two creatures from a mod that carried -1, which does not paralyze.
 - 1.2.0: a value is only cleared when no running effect accounts for it (1.1.0 could clear

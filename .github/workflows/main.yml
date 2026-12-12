@@ -6,6 +6,15 @@ on:
   workflow_dispatch:
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check matching, stack accounting, queue order and timers
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror tests/PerformanceTests.cpp -o performance-tests
+          ./performance-tests
+
   build:
     runs-on: windows-2022
     steps:
@@ -65,7 +74,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: REW_UniversalWeaponSkinRandomizer
-          path: build/output/REW_UniversalWeaponSkinRandomizer.dll
+          path: |
+            build/output/REW_UniversalWeaponSkinRandomizer.dll
+            build/output/REW_UniversalWeaponSkinRandomizer.ini
           if-no-files-found: error
 
   build-stuck-actor-fix:

@@ -10,7 +10,7 @@ extern "C" DLLEXPORT bool F4SEAPI F4SEPlugin_Query(
 
     a_info->infoVersion = F4SE::PluginInfo::kVersion;
     a_info->name = "REW Universal Weapon Skin Randomizer";
-    a_info->version = 1;
+    a_info->version = (3u << 24) | (3u << 16) | (3u << 4);
     return true;
 }
 

@@ -1,4 +1,5 @@
 #include "Plugin.h"
+#include "../shared/FramePump.h"
 #include "SkinRandomizer.h"
 
 namespace
@@ -18,7 +19,7 @@ namespace
     constexpr F4SE::PluginVersionData MakeVersionData() noexcept
     {
         F4SE::PluginVersionData data{};
-        data.pluginVersion = PackVersion(3, 2, 2);
+        data.pluginVersion = PackVersion(3, 3, 3);
         for (std::size_t i = 0; i < sizeof(kPluginName) - 1 && i < sizeof(data.name) - 1; ++i) {
             data.name[i] = kPluginName[i];
         }
@@ -39,7 +40,7 @@ namespace
         auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(logPath.string(), true);
         auto log = std::make_shared<spdlog::logger>("rew-skin-randomizer", std::move(sink));
         log->set_level(spdlog::level::info);
-        log->flush_on(spdlog::level::info);
+        log->flush_on(spdlog::level::warn);
         spdlog::set_default_logger(std::move(log));
         spdlog::set_pattern("[%H:%M:%S.%e] [%^%l%$] %v");
         return true;
@@ -82,7 +83,10 @@ bool Plugin::Initialize(const F4SE::LoadInterface* a_f4se)
     }
 
     F4SE::Init(a_f4se);
-    // No code hooks: the plugin works entirely through engine event sinks.
+    const auto registrar = FramePump::GetRegistrar(a_f4se);
+    if (!registrar) {
+        return false;
+    }
 
     const auto serialization = F4SE::GetSerializationInterface();
     if (!SkinRandomizer::RegisterSerialization(serialization)) {
@@ -96,6 +100,7 @@ bool Plugin::Initialize(const F4SE::LoadInterface* a_f4se)
         return false;
     }
 
-    spdlog::info("REW Universal Weapon Skin Randomizer 3.2.5 loaded; skins are looked up when the game data is ready.");
+    FramePump::Install<SkinRandomizer::Tick>(registrar);
+    spdlog::info("REW Universal Weapon Skin Randomizer 3.3.3 loaded; skins are looked up when the game data is ready.");
     return true;
 }
